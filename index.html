@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Uni Blob</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #1a1a1e;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  }
+  canvas {
+    display: block;
+    width: 500px;
+    height: 500px;
+  }
+  #controls {
+    margin-top: 24px;
+    display: flex;
+    gap: 12px;
+  }
+  #controls button {
+    padding: 10px 24px;
+    border: 2px solid rgba(255,255,255,0.15);
+    border-radius: 24px;
+    background: rgba(255,255,255,0.05);
+    color: rgba(255,255,255,0.7);
+    font-size: 14px;
+    cursor: pointer;
+    transition: all 0.3s ease;
+    outline: none;
+  }
+  #controls button:hover {
+    background: rgba(255,255,255,0.1);
+    color: #fff;
+  }
+  #controls button.active {
+    border-color: rgba(255,255,255,0.5);
+    background: rgba(255,255,255,0.15);
+    color: #fff;
+  }
+  .hint {
+    margin-top: 12px;
+    color: rgba(255,255,255,0.3);
+    font-size: 12px;
+  }
+</style>
+</head>
+<body>
+
+<canvas id="c"></canvas>
+<div id="controls">
+  <button class="active" onclick="setState(0)">Listening</button>
+  <button onclick="setState(1)">Speaking</button>
+  <button onclick="setState(2)">Thinking</button>
+</div>
+<div class="hint">Press 1 / 2 / 3 to switch states</div>
+
+<script id="vs" type="x-shader/x-vertex">
+attribute vec2 a_pos;
+varying vec2 v_uv;
+void main() {
+  v_uv = a_pos * 0.5 + 0.5;
+  gl_Position = vec4(a_pos, 0.0, 1.0);
+}
+</script>
+
+<script id="fs" type="x-shader/x-fragment">
+precision highp float;
+
+varying vec2 v_uv;
+uniform float u_time;
+uniform vec2 u_resolution;
+uniform float u_cloudSpeed;
+uniform float u_blobSpread;
+uniform float u_saturation;
+uniform float u_redSize;
+uniform float u_redBright;
+uniform float u_blinkProgress;
+uniform float u_squint;
+uniform vec2 u_eyeOffset;
+
+// --- Gaussian blob weight ---
+float blob(vec2 p, vec2 center, float sigma) {
+  vec2 d = p - center;
+  return exp(-dot(d, d) / (2.0 * sigma * sigma));
+}
+
+// --- Rounded rect SDF ---
+float roundedRect(vec2 p, vec2 center, vec2 halfSize, float r) {
+  vec2 d = abs(p - center) - halfSize + r;
+  return length(max(d, 0.0)) + min(max(d.x, d.y), 0.0) - r;
+}
+
+void main() {
+  vec2 uv = v_uv;
+  // Make coordinates square regardless of canvas aspect
+  float aspect = u_resolution.x / u_resolution.y;
+  uv.x = (uv.x - 0.5) * aspect + 0.5;
+
+  vec2 center = vec2(0.5, 0.48); // slightly above center for shadow room
+  float dist = length(uv - center);
+
+  float t = u_time * u_cloudSpeed;
+
+  // --- Transparent background, shadow as dark overlay ---
+  vec3 color = vec3(0.0);
+  float alpha = 0.0;
+
+  // Shadow beneath the ball
+  vec2 shadowCenter = vec2(0.5, 0.72);
+  float shadowDist = length((uv - shadowCenter) * vec2(1.0, 3.0));
+  float shadow = exp(-shadowDist * shadowDist * 12.0) * 0.4;
+  alpha = shadow;
+  color = vec3(0.0);
+
+  // --- Cloud interior ---
+  float innerR = 0.40;
+  float cloudMask = 1.0 - smoothstep(innerR - 0.005, innerR + 0.005, dist);
+
+  if (cloudMask > 0.001) {
+    vec2 p = uv - center; // position relative to blob center
+    float sp = u_blobSpread;
+
+    // --- Metaball cloud blobs ---
+    // Colors — intense pink/rose and vivid teal
+    float rb = u_redBright;
+    vec3 red1 = vec3(0.92 * rb, 0.25 * rb, 0.30 * rb);
+    vec3 red2 = vec3(0.95 * rb, 0.32 * rb, 0.36 * rb);
+    vec3 red3 = vec3(0.88 * rb, 0.20 * rb, 0.26 * rb);
+    vec3 teal1 = vec3(0.20, 0.55, 0.65);
+    vec3 teal2 = vec3(0.15, 0.48, 0.60);
+    vec3 teal3 = vec3(0.25, 0.60, 0.68);
+    vec3 teal4 = vec3(0.18, 0.52, 0.62);
+
+    // 5 red blobs — wander around center with cloud-like drift
+    vec2 r0 = vec2(sin(t*0.15)*0.12, cos(t*0.11)*0.10) * sp;
+    vec2 r1 = vec2(cos(t*0.09+1.5)*0.10, sin(t*0.13+0.8)*0.12) * sp;
+    vec2 r2 = vec2(sin(t*0.12+3.0)*0.08, cos(t*0.10+2.0)*0.11) * sp;
+    vec2 r3 = vec2(sin(t*0.08+4.5)*0.11, cos(t*0.14+3.5)*0.09) * sp; // drifts lower
+    vec2 r4 = vec2(cos(t*0.11+0.7)*0.09, sin(t*0.07+5.0)*0.13) * sp; // extra wander
+
+    // 4 teal blobs — evenly spaced, more wobble for organic movement
+    float PI = 3.14159;
+    float tealBase = 0.22;
+    float baseAngle = t * 0.05; // slightly faster rotation
+
+    float a0 = baseAngle;
+    float a1 = baseAngle + PI * 0.5;
+    float a2 = baseAngle + PI;
+    float a3 = baseAngle + PI * 1.5;
+
+    // More wobble (±20°) and radial breathing
+    vec2 t0 = vec2(cos(a0 + sin(t*0.11)*0.35), sin(a0 + sin(t*0.11)*0.35)) * (tealBase + sin(t*0.13)*0.05) * sp;
+    vec2 t1 = vec2(cos(a1 + sin(t*0.09+1.0)*0.35), sin(a1 + sin(t*0.09+1.0)*0.35)) * (tealBase + sin(t*0.15+2.0)*0.05) * sp;
+    vec2 t2 = vec2(cos(a2 + sin(t*0.10+2.0)*0.35), sin(a2 + sin(t*0.10+2.0)*0.35)) * (tealBase + sin(t*0.12+4.0)*0.05) * sp;
+    vec2 t3 = vec2(cos(a3 + sin(t*0.08+3.0)*0.35), sin(a3 + sin(t*0.08+3.0)*0.35)) * (tealBase + sin(t*0.14+1.0)*0.05) * sp;
+
+    float sigR = u_redSize;
+    float sigT = 0.19;
+
+    // Red and teal fields computed separately
+    float rw0 = blob(p, r0, sigR);
+    float rw1 = blob(p, r1, sigR * 0.95);
+    float rw2 = blob(p, r2, sigR * 0.9);
+    float rw3 = blob(p, r3, sigR * 0.85);
+    float rw4 = blob(p, r4, sigR * 0.9);
+    float redField = rw0 + rw1 + rw2 + rw3 + rw4;
+
+    float tw0 = blob(p, t0, sigT);
+    float tw1 = blob(p, t1, sigT * 1.1);
+    float tw2 = blob(p, t2, sigT * 0.95);
+    float tw3 = blob(p, t3, sigT);
+    float tealField = tw0 + tw1 + tw2 + tw3;
+
+    // Blend by ratio — keeps colors vivid, no dilution
+    float blend = tealField / (redField + tealField + 0.001);
+
+    // Weighted color within each family (subtle variation)
+    vec3 redColor = (red1*rw0 + red2*rw1 + red3*rw2 + red1*rw3 + red2*rw4) / (redField + 0.001);
+    vec3 tealColor = (teal1*tw0 + teal2*tw1 + teal3*tw2 + teal4*tw3) / (tealField + 0.001);
+
+    // Sharp S-curve: snap toward pure red or pure teal, avoid grey middle
+    blend = smoothstep(0.3, 0.7, blend);
+    vec3 cloudColor = mix(redColor, tealColor, blend);
+
+    // Subtle depth: slight darkening at sphere edge
+    float depth = 1.0 - smoothstep(0.15, innerR, dist) * 0.12;
+    cloudColor *= depth;
+
+    // Saturation adjustment per state
+    float lum = dot(cloudColor, vec3(0.299, 0.587, 0.114));
+    cloudColor = mix(vec3(lum), cloudColor, u_saturation);
+
+    color = mix(color, cloudColor, cloudMask);
+    alpha = max(alpha, cloudMask);
+  }
+
+  // --- Thinner white ring with cyan inner shadow ---
+  float ringInner = 0.40;
+  float ringOuter = 0.46;
+
+  float ringAlpha = smoothstep(ringInner - 0.004, ringInner + 0.004, dist)
+                  * (1.0 - smoothstep(ringOuter - 0.004, ringOuter + 0.004, dist));
+
+  if (ringAlpha > 0.001) {
+    float ringPos = (dist - ringInner) / (ringOuter - ringInner);
+    vec2 toPixel = normalize(uv - center);
+
+    // Pure white base
+    vec3 ringColor = vec3(0.97, 0.97, 0.98);
+
+    // Inner shadow — light cyan, cast inward from the ring onto itself
+    // Strongest at inner edge (ringPos=0), fades toward middle
+    vec3 cyanShadow = vec3(0.62, 0.86, 0.90);
+    float innerShadowStrength = exp(-ringPos * 5.0); // strong at inner edge, fades
+    ringColor = mix(ringColor, cyanShadow, innerShadowStrength * 0.55);
+
+    // Also darken the inner edge slightly (shadow depth)
+    ringColor *= 1.0 - innerShadowStrength * 0.15;
+
+    // Specular highlight — bright white arc at top-left
+    vec2 lightDir = normalize(vec2(-0.5, -0.7));
+    float specAngle = dot(toPixel, lightDir);
+    float spec = pow(max(specAngle, 0.0), 3.0) * 0.1;
+    ringColor += spec;
+
+    // Shadow on the ring — darker on bottom-right
+    vec2 shadowDir = normalize(vec2(0.4, 0.6));
+    float shadowAngle = dot(toPixel, shadowDir);
+    float ringShadow = pow(max(shadowAngle, 0.0), 2.0) * 0.2;
+    ringColor -= ringShadow;
+
+    // 3D roundness
+    float crossSection = sin(ringPos * 3.14159);
+    ringColor *= 0.84 + 0.16 * crossSection;
+
+    color = mix(color, ringColor, ringAlpha);
+    alpha = max(alpha, ringAlpha);
+  }
+
+  // Outer cyan shadow/glow cast by the white ring
+  float glowDist = dist - ringOuter;
+  if (glowDist > 0.0 && glowDist < 0.08) {
+    float glow = exp(-glowDist * 30.0) * 0.3;
+    vec3 cyanGlow = vec3(0.55, 0.85, 0.90);
+    color = mix(color, cyanGlow, glow);
+    alpha = max(alpha, glow);
+  }
+
+  // --- Eyes ---
+  // Eye dimensions in UV space (based on ~500px canvas, 26x66px eyes)
+  float eyeW = 0.026;  // half-width
+  float eyeH = 0.066;  // half-height
+  float eyeR = 0.026;  // corner radius = half-width for pill shape
+  float eyeGap = 0.088; // half-distance between eye centers
+
+  // Blink + squint: shrink height
+  float closedness = max(u_blinkProgress, u_squint);
+  float blinkH = eyeH * (1.0 - closedness);
+
+  vec2 eyeCenter = center + vec2(0.0, 0.04) + u_eyeOffset;
+
+  float leftEye = roundedRect(uv, eyeCenter + vec2(-eyeGap, 0.0), vec2(eyeW, blinkH), eyeR);
+  float rightEye = roundedRect(uv, eyeCenter + vec2(eyeGap, 0.0), vec2(eyeW, blinkH), eyeR);
+
+  float eyeMask = 1.0 - smoothstep(0.0, 0.003, min(leftEye, rightEye));
+  // Only draw eyes inside the blob
+  eyeMask *= cloudMask;
+
+  color = mix(color, vec3(1.0), eyeMask);
+
+  gl_FragColor = vec4(color, alpha);
+}
+</script>
+
+<script>
+// --- WebGL Setup ---
+const canvas = document.getElementById('c');
+const dpr = Math.min(window.devicePixelRatio || 1, 2);
+const size = 500;
+canvas.width = size * dpr;
+canvas.height = size * dpr;
+
+const gl = canvas.getContext('webgl', { antialias: true, alpha: true, premultipliedAlpha: false });
+if (!gl) { document.body.innerHTML = '<p style="color:#fff;text-align:center;margin-top:40vh">WebGL not supported</p>'; }
+gl.enable(gl.BLEND);
+gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
+
+function compileShader(type, src) {
+  const s = gl.createShader(type);
+  gl.shaderSource(s, src);
+  gl.compileShader(s);
+  if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) {
+    console.error(gl.getShaderInfoLog(s));
+    return null;
+  }
+  return s;
+}
+
+const vs = compileShader(gl.VERTEX_SHADER, document.getElementById('vs').textContent);
+const fs = compileShader(gl.FRAGMENT_SHADER, document.getElementById('fs').textContent);
+const prog = gl.createProgram();
+gl.attachShader(prog, vs);
+gl.attachShader(prog, fs);
+gl.linkProgram(prog);
+if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) {
+  console.error(gl.getProgramInfoLog(prog));
+}
+gl.useProgram(prog);
+
+// Fullscreen quad
+const buf = gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1,-1, 1,-1, -1,1, 1,1]), gl.STATIC_DRAW);
+const aPos = gl.getAttribLocation(prog, 'a_pos');
+gl.enableVertexAttribArray(aPos);
+gl.vertexAttribPointer(aPos, 2, gl.FLOAT, false, 0, 0);
+
+// Uniforms
+const uTime = gl.getUniformLocation(prog, 'u_time');
+const uRes = gl.getUniformLocation(prog, 'u_resolution');
+const uCloudSpeed = gl.getUniformLocation(prog, 'u_cloudSpeed');
+const uBlobSpread = gl.getUniformLocation(prog, 'u_blobSpread');
+const uSaturation = gl.getUniformLocation(prog, 'u_saturation');
+const uRedSize = gl.getUniformLocation(prog, 'u_redSize');
+const uRedBright = gl.getUniformLocation(prog, 'u_redBright');
+const uBlinkProgress = gl.getUniformLocation(prog, 'u_blinkProgress');
+const uSquint = gl.getUniformLocation(prog, 'u_squint');
+const uEyeOffset = gl.getUniformLocation(prog, 'u_eyeOffset');
+
+gl.uniform2f(uRes, canvas.width, canvas.height);
+
+// --- State System ---
+const STATES = [
+  { cloudSpeed: 0.10, blobSpread: 1.0, saturation: 1.0, redSize: 0.18, redBright: 1.0, squint: 0, eyeXOff: 0, eyeYOff: 0 },         // Listening
+  { cloudSpeed: 0.18, blobSpread: 1.3, saturation: 1.06, redSize: 0.19, redBright: 1.06, squint: 0, eyeXOff: 0, eyeYOff: 0 },  // Speaking — bigger, brighter red
+  { cloudSpeed: 0.13, blobSpread: 1.1, saturation: 0.96, redSize: 0.17, redBright: 1.0, squint: 0.45, eyeXOff: 0.008, eyeYOff: -0.012 }, // Thinking — smaller red
+];
+
+let currentState = 0;
+let fromParams = { ...STATES[0] };
+let toParams = { ...STATES[0] };
+let stateBlend = 1.0;
+let stateBlendStart = 0;
+const BLEND_DURATION = 3000; // ms — very gentle transition
+
+let params = { ...STATES[0] };
+let currentSquint = 0;
+
+function setState(idx) {
+  if (idx === currentState && stateBlend >= 1.0) return;
+  currentState = idx;
+  fromParams = { ...params };
+  toParams = { ...STATES[idx] };
+  stateBlend = 0;
+  stateBlendStart = performance.now();
+
+  document.querySelectorAll('#controls button').forEach((b, i) => {
+    b.classList.toggle('active', i === idx);
+  });
+}
+
+function lerpParams(a, b, t) {
+  const r = {};
+  for (const k in a) r[k] = a[k] + (b[k] - a[k]) * t;
+  return r;
+}
+
+function easeInOut(t) {
+  return t < 0.5 ? 2 * t * t : 1 - Math.pow(-2 * t + 2, 2) / 2;
+}
+
+// --- Blink System (all time-based) ---
+let blinkProgress = 0;
+let blinkPhase = 'idle';
+let lastBlinkEnd = 0;
+let nextBlinkDelay = 2500 + Math.random() * 3000;
+let blinkStart = 0;
+let blinksRemaining = 0; // for double-blink
+const BLINK_CLOSE_MS = 90;
+const BLINK_OPEN_MS = 130;
+
+function updateBlink(now) {
+  if (blinkPhase === 'idle') {
+    if (now - lastBlinkEnd >= nextBlinkDelay) {
+      blinkPhase = 'closing';
+      blinkStart = now;
+      blinksRemaining = Math.random() < 0.2 ? 2 : 1;
+    }
+  } else if (blinkPhase === 'closing') {
+    const t = Math.min((now - blinkStart) / BLINK_CLOSE_MS, 1.0);
+    blinkProgress = t;
+    if (t >= 1.0) {
+      blinkPhase = 'opening';
+      blinkStart = now;
+    }
+  } else if (blinkPhase === 'opening') {
+    const t = Math.min((now - blinkStart) / BLINK_OPEN_MS, 1.0);
+    blinkProgress = 1.0 - t;
+    if (t >= 1.0) {
+      blinkProgress = 0;
+      blinksRemaining--;
+      if (blinksRemaining > 0) {
+        // Double blink — short pause then blink again
+        blinkPhase = 'pause';
+        blinkStart = now;
+      } else {
+        blinkPhase = 'idle';
+        lastBlinkEnd = now;
+        nextBlinkDelay = 2500 + Math.random() * 3500;
+      }
+    }
+  } else if (blinkPhase === 'pause') {
+    if (now - blinkStart >= 70) {
+      blinkPhase = 'closing';
+      blinkStart = now;
+    }
+  }
+}
+
+// --- Eye Wander ---
+let eyeWanderX = 0, eyeWanderY = 0;
+let eyeTargetX = 0, eyeTargetY = 0;
+let wanderTimer = 0;
+let nextWander = 1500 + Math.random() * 2500;
+const WANDER_RANGE = 0.008;
+
+function updateWander() {
+  wanderTimer += 16.67;
+  if (wanderTimer >= nextWander) {
+    wanderTimer = 0;
+    nextWander = 1500 + Math.random() * 3000;
+    eyeTargetX = (Math.random() - 0.5) * 2 * WANDER_RANGE;
+    eyeTargetY = (Math.random() - 0.5) * 2 * WANDER_RANGE;
+  }
+  // Smooth interpolation
+  eyeWanderX += (eyeTargetX - eyeWanderX) * 0.04;
+  eyeWanderY += (eyeTargetY - eyeWanderY) * 0.04;
+}
+
+// --- Keyboard ---
+document.addEventListener('keydown', (e) => {
+  if (e.key === '1') setState(0);
+  else if (e.key === '2') setState(1);
+  else if (e.key === '3') setState(2);
+});
+
+// --- Render Loop ---
+const startTime = performance.now();
+
+function render(now) {
+  const t = (now - startTime) / 1000.0;
+
+  // Update state blend
+  if (stateBlend < 1.0) {
+    stateBlend = Math.min((now - stateBlendStart) / BLEND_DURATION, 1.0);
+    params = lerpParams(fromParams, toParams, easeInOut(stateBlend));
+  }
+
+  // Update blink & wander
+  updateBlink(now);
+  updateWander();
+
+  // Squint — fast, separate from cloud blend, with nice overshoot curve
+  const squintTarget = STATES[currentState].squint;
+  currentSquint += (squintTarget - currentSquint) * 0.08; // fast spring-like
+  // Tiny overshoot snap
+  if (Math.abs(squintTarget - currentSquint) < 0.005) currentSquint = squintTarget;
+
+  // Set uniforms
+  gl.uniform1f(uTime, t);
+  gl.uniform1f(uCloudSpeed, params.cloudSpeed);
+  gl.uniform1f(uBlobSpread, params.blobSpread);
+  gl.uniform1f(uSaturation, params.saturation);
+  gl.uniform1f(uRedSize, params.redSize);
+  gl.uniform1f(uRedBright, params.redBright);
+  gl.uniform1f(uBlinkProgress, blinkProgress);
+  gl.uniform1f(uSquint, currentSquint);
+  gl.uniform2f(uEyeOffset,
+    eyeWanderX + params.eyeXOff,
+    eyeWanderY + params.eyeYOff
+  );
+
+  gl.viewport(0, 0, canvas.width, canvas.height);
+  gl.clearColor(0, 0, 0, 0);
+  gl.clear(gl.COLOR_BUFFER_BIT);
+  gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+
+  requestAnimationFrame(render);
+}
+
+requestAnimationFrame(render);
+</script>
+
+</body>
+</html>
